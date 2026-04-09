@@ -9,6 +9,7 @@ import type {
   RetainResponse,
   RecallRequest,
   RecallResponse,
+  BankStats,
 } from './types.js';
 import * as log from './logger.js';
 
@@ -94,6 +95,16 @@ export class HindsightClient {
     return this.setBankMissionSubprocess(mission);
   }
 
+  async ensureBankMission(mission: string): Promise<void> {
+    if (!mission || mission.trim().length === 0) {
+      return;
+    }
+    if (this.httpMode) {
+      return this.ensureBankMissionHttp(mission);
+    }
+    return this.ensureBankMissionSubprocess(mission);
+  }
+
   private async setBankMissionHttp(mission: string): Promise<void> {
     try {
       const url = `${this.apiUrl}/v1/default/banks/${encodeURIComponent(this.bankId)}`;
@@ -125,6 +136,28 @@ export class HindsightClient {
     }
   }
 
+  private async ensureBankMissionHttp(mission: string): Promise<void> {
+    const url = `${this.apiUrl}/v1/default/banks/${encodeURIComponent(this.bankId)}`;
+    const res = await fetch(url, {
+      method: 'PUT',
+      headers: this.httpHeaders(),
+      body: JSON.stringify({ mission }),
+      signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
+    });
+    if (!res.ok) {
+      const body = await res.text().catch(() => '');
+      throw new Error(`Failed to set bank mission (HTTP ${res.status}): ${body}`);
+    }
+    log.verbose('bank mission ensured via HTTP');
+  }
+
+  private async ensureBankMissionSubprocess(mission: string): Promise<void> {
+    const [cmd, ...baseArgs] = this.getEmbedCommand();
+    const args = [...baseArgs, '--profile', 'openclaw', 'bank', 'mission', this.bankId, sanitize(mission)];
+    const { stdout } = await execFileAsync(cmd, args, { maxBuffer: MAX_BUFFER });
+    log.verbose(`bank mission ensured: ${stdout.trim()}`);
+  }
+
   // --- retain ---
 
   async retain(request: RetainRequest): Promise<RetainResponse> {
@@ -142,6 +175,7 @@ export class HindsightClient {
         document_id: request.document_id || 'conversation',
         metadata: request.metadata,
       }],
+      document_tags: request.tags,
       async: true,
     };
 
@@ -257,5 +291,22 @@ export class HindsightClient {
     } catch (error) {
       throw new Error(`Failed to recall memories: ${error}`, { cause: error });
     }
+  }
+
+  async getBankStats(): Promise<BankStats> {
+    if (!this.httpMode) {
+      throw new Error('Bank stats are only available in HTTP mode');
+    }
+    const url = `${this.apiUrl}/v1/default/banks/${encodeURIComponent(this.bankId)}/stats`;
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: this.httpHeaders(),
+      signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`Failed to get bank stats (HTTP ${res.status}): ${text}`);
+    }
+    return res.json() as Promise<BankStats>;
   }
 }

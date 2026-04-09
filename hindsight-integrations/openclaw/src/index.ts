@@ -1,7 +1,8 @@
-import type { MoltbotPluginAPI, PluginConfig, PluginHookAgentContext, MemoryResult } from './types.js';
+import type { MoltbotPluginAPI, PluginConfig, PluginHookAgentContext, MemoryResult, RetainRequest } from './types.js';
 import { HindsightEmbedManager } from './embed-manager.js';
 import { HindsightClient, type HindsightClientOptions } from './client.js';
 import { RetainQueue } from './retain-queue.js';
+import { compileSessionPatterns, matchesSessionPattern } from './session-patterns.js';
 import { createHash } from 'crypto';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
@@ -43,10 +44,11 @@ const DEFAULT_RECALL_TIMEOUT_MS = 10_000;
 // Cache sender IDs discovered in before_prompt_build (where event.prompt has the metadata
 // blocks) so agent_end can look them up — event.messages in agent_end is clean history.
 const senderIdBySession = new Map<string, string>();
+const documentSequenceBySession = new Map<string, number>();
 
-// Guard against double hook registration on the same api instance
-// Uses a WeakSet so each api instance can only register hooks once
-const registeredApis = new WeakSet<object>();
+// Guard against duplicate hook registration within a single runtime load.
+// Do not tie this to api instance identity, which can be brittle across loader phases.
+let hooksRegistered = false;
 
 // Cooldown + guard to prevent concurrent reinit attempts
 let lastReinitAttempt = 0;
@@ -134,23 +136,23 @@ function formatCurrentTimeForRecall(date = new Date()): string {
  * Throttled to one attempt per 30s to avoid hammering a down service.
  * Only works if initialization was attempted at least once (isInitialized guard).
  */
-async function lazyReinit(): Promise<void> {
+async function lazyReinit(configOverride?: PluginConfig): Promise<void> {
   const now = Date.now();
   if (now - lastReinitAttempt < REINIT_COOLDOWN_MS || isReinitInProgress) {
     return;
   }
 
-  // Only attempt lazy reinit if we've already done initial setup
-  // (i.e., service.start() was called at least once)
-  if (!currentPluginConfig) {
-    debug('[Hindsight] lazyReinit skipped - no plugin config (service.start() not called yet)');
+  const config = configOverride ?? currentPluginConfig;
+  if (!config) {
+    debug('[Hindsight] lazyReinit skipped - no plugin config available');
     return;
   }
 
+  // Persist config if we only have it from the live hook registration path.
+  currentPluginConfig = config;
+
   isReinitInProgress = true;
   lastReinitAttempt = now;
-
-  const config = currentPluginConfig;
   const externalApi = detectExternalApi(config);
   if (!externalApi.apiUrl) {
     isReinitInProgress = false;
@@ -175,7 +177,7 @@ async function lazyReinit(): Promise<void> {
     const defaultBankId = deriveBankId(undefined, config);
     client.setBankId(defaultBankId);
 
-    if (config.bankMission && !config.dynamicBankId) {
+    if (config.bankMission && usesStaticBank(config)) {
       await client.setBankMission(config.bankMission);
     }
 
@@ -200,6 +202,11 @@ if (typeof global !== 'undefined') {
       // If initPromise is null, it means service.start() hasn't been called yet
       // (CLI mode, not gateway mode). Hooks should gracefully no-op.
       if (!initPromise) {
+        if (currentPluginConfig) {
+          log.warn('waitForReady called before service.start() — attempting lazy initialization fallback');
+          await lazyReinit(currentPluginConfig);
+          return;
+        }
         log.warn('waitForReady called before service.start() — hooks will no-op (expected in CLI mode)');
         return;
       }
@@ -222,7 +229,7 @@ if (typeof global !== 'undefined') {
     getClientForContext: async (ctx: PluginHookAgentContext | undefined) => {
       if (!client) {return null;}
       const config = currentPluginConfig || {};
-      if (config.dynamicBankId === false) {
+      if (usesStaticBank(config)) {
         return client;
       }
       const bankId = deriveBankId(ctx, config);
@@ -244,7 +251,7 @@ if (typeof global !== 'undefined') {
       }
 
       // Set bank mission on first use of this bank (if configured)
-      if (config.bankMission && config.dynamicBankId && !banksWithMissionSet.has(bankId)) {
+      if (config.bankMission && !usesStaticBank(config) && !banksWithMissionSet.has(bankId)) {
         try {
           await bankClient.setBankMission(config.bankMission);
           banksWithMissionSet.add(bankId);
@@ -267,6 +274,29 @@ const __dirname = dirname(__filename);
 
 // Default bank name (fallback when channel context not available)
 const DEFAULT_BANK_NAME = 'openclaw';
+
+function getConfiguredBankId(pluginConfig: PluginConfig): string | undefined {
+  if (typeof pluginConfig.bankId !== 'string') {
+    return undefined;
+  }
+
+  const trimmed = pluginConfig.bankId.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function usesStaticBank(pluginConfig: PluginConfig): boolean {
+  return pluginConfig.dynamicBankId === false;
+}
+
+function getDefaultBankId(pluginConfig: PluginConfig): string {
+  return pluginConfig.bankIdPrefix ? `${pluginConfig.bankIdPrefix}-${DEFAULT_BANK_NAME}` : DEFAULT_BANK_NAME;
+}
+
+function getStaticBankId(pluginConfig: PluginConfig): string {
+  const configuredBankId = getConfiguredBankId(pluginConfig);
+  const baseBankId = configuredBankId || DEFAULT_BANK_NAME;
+  return pluginConfig.bankIdPrefix ? `${pluginConfig.bankIdPrefix}-${baseBankId}` : baseBankId;
+}
 
 /**
  * Strip plugin-injected memory tags from content to prevent retain feedback loop.
@@ -515,12 +545,12 @@ function parseSessionKey(sessionKey: string): { agentId?: string; provider?: str
 
 export function deriveBankId(ctx: PluginHookAgentContext | undefined, pluginConfig: PluginConfig): string {
   if (pluginConfig.dynamicBankId === false) {
-    return pluginConfig.bankIdPrefix ? `${pluginConfig.bankIdPrefix}-openclaw` : 'openclaw';
+    return getStaticBankId(pluginConfig);
   }
 
   // When no context is available, fall back to the static default bank.
   if (!ctx) {
-    return pluginConfig.bankIdPrefix ? `${pluginConfig.bankIdPrefix}-openclaw` : 'openclaw';
+    return getDefaultBankId(pluginConfig);
   }
 
   const fields = pluginConfig.dynamicBankGranularity?.length ? pluginConfig.dynamicBankGranularity : ['agent', 'channel', 'user'];
@@ -581,7 +611,7 @@ const PROVIDER_DETECTION = [
   { name: 'claude-code', keyEnv: '' },
 ];
 
-function detectLLMConfig(pluginConfig?: PluginConfig): {
+export function detectLLMConfig(pluginConfig?: PluginConfig): {
   provider?: string;
   apiKey?: string;
   model?: string;
@@ -705,7 +735,7 @@ function detectLLMConfig(pluginConfig?: PluginConfig): {
  * Detect external Hindsight API configuration.
  * Priority: env vars > plugin config
  */
-function detectExternalApi(pluginConfig?: PluginConfig): {
+export function detectExternalApi(pluginConfig?: PluginConfig): {
   apiUrl: string | null;
   apiToken: string | null;
 } {
@@ -717,7 +747,7 @@ function detectExternalApi(pluginConfig?: PluginConfig): {
 /**
  * Build HindsightClientOptions from LLM config, plugin config, and external API settings.
  */
-function buildClientOptions(
+export function buildClientOptions(
   llmConfig: { provider?: string; apiKey?: string; model?: string },
   pluginCfg: PluginConfig,
   externalApi: { apiUrl: string | null; apiToken: string | null },
@@ -768,6 +798,9 @@ async function checkExternalApiHealth(apiUrl: string, apiToken?: string | null):
 function getPluginConfig(api: MoltbotPluginAPI): PluginConfig {
   const config = api.config.plugins?.entries?.['hindsight-openclaw']?.config || {};
   const defaultMission = 'You are an AI assistant helping users across multiple communication channels (Telegram, Slack, Discord, etc.). Remember user preferences, instructions, and important context from conversations to provide personalized assistance.';
+  const envBankId = typeof process.env.HINDSIGHT_BANK_ID === 'string' && process.env.HINDSIGHT_BANK_ID.trim().length > 0
+    ? process.env.HINDSIGHT_BANK_ID.trim()
+    : undefined;
 
   return {
     bankMission: config.bankMission || defaultMission,
@@ -783,8 +816,13 @@ function getPluginConfig(api: MoltbotPluginAPI): PluginConfig {
     apiPort: config.apiPort || 9077,
     // Dynamic bank ID options (default: enabled)
     dynamicBankId: config.dynamicBankId !== false,
+    bankId: envBankId || (typeof config.bankId === 'string' && config.bankId.trim().length > 0 ? config.bankId.trim() : undefined),
     bankIdPrefix: config.bankIdPrefix,
-    excludeProviders: Array.isArray(config.excludeProviders) ? config.excludeProviders : [],
+    retainTags: Array.isArray(config.retainTags) ? config.retainTags.filter((tag): tag is string => typeof tag === 'string') : undefined,
+    retainSource: typeof config.retainSource === 'string' && config.retainSource.trim().length > 0 ? config.retainSource.trim() : undefined,
+    excludeProviders: Array.isArray(config.excludeProviders)
+      ? Array.from(new Set(['heartbeat', ...config.excludeProviders.filter((provider): provider is string => typeof provider === 'string')]))
+      : ['heartbeat'],
     autoRecall: config.autoRecall !== false, // Default: true (on) — backward compatible
     dynamicBankGranularity: Array.isArray(config.dynamicBankGranularity) ? config.dynamicBankGranularity : undefined,
     autoRetain: config.autoRetain !== false, // Default: true
@@ -804,12 +842,16 @@ function getPluginConfig(api: MoltbotPluginAPI): PluginConfig {
         : DEFAULT_RECALL_PROMPT_PREAMBLE,
     recallInjectionPosition: typeof config.recallInjectionPosition === 'string' && ['prepend', 'append', 'user'].includes(config.recallInjectionPosition) ? config.recallInjectionPosition as PluginConfig['recallInjectionPosition'] : undefined,
     recallTimeoutMs: typeof config.recallTimeoutMs === 'number' && config.recallTimeoutMs >= 1000 ? config.recallTimeoutMs : undefined,
+    ignoreSessionPatterns: Array.isArray(config.ignoreSessionPatterns) ? config.ignoreSessionPatterns : [],
+    statelessSessionPatterns: Array.isArray(config.statelessSessionPatterns) ? config.statelessSessionPatterns : [],
+    skipStatelessSessions: config.skipStatelessSessions !== false,
     debug: config.debug ?? false,
   };
 }
 
 export default function (api: MoltbotPluginAPI) {
   try {
+    log.info('plugin entry invoked');
     debug('[Hindsight] Plugin loading...');
 
     // Get plugin config first (needed for debug flag and service registration)
@@ -834,9 +876,11 @@ export default function (api: MoltbotPluginAPI) {
     // happens in service.start() which is ONLY called on gateway start,
     // not on every CLI command.
     debug('[Hindsight] Registering service...');
+    log.info('registering plugin service');
     api.registerService({
       id: 'hindsight-memory',
       async start() {
+        log.info('service.start invoked');
         debug('[Hindsight] Service start called - beginning heavy initialization...');
 
         // Detect LLM configuration (env vars > plugin config > auto-detect)
@@ -855,12 +899,13 @@ export default function (api: MoltbotPluginAPI) {
           debug(`[Hindsight] Custom bank mission configured: "${pluginConfig.bankMission.substring(0, 50)}..."`);
         }
 
-        // Log dynamic bank ID mode
+        // Log bank ID mode
         if (pluginConfig.dynamicBankId) {
           const prefixInfo = pluginConfig.bankIdPrefix ? ` (prefix: ${pluginConfig.bankIdPrefix})` : '';
           debug(`[Hindsight] ✓ Dynamic bank IDs enabled${prefixInfo} - each channel gets isolated memory`);
         } else {
-          debug(`[Hindsight] Dynamic bank IDs disabled - using static bank: ${DEFAULT_BANK_NAME}`);
+          const sourceInfo = getConfiguredBankId(pluginConfig) ? 'configured' : 'default';
+          debug(`[Hindsight] Dynamic bank IDs disabled - using ${sourceInfo} static bank: ${getStaticBankId(pluginConfig)}`);
         }
 
         // Detect external API mode
@@ -933,7 +978,7 @@ export default function (api: MoltbotPluginAPI) {
 
               // Note: Bank mission will be set per-bank when dynamic bank IDs are enabled
               // For now, set it on the default bank
-              if (pluginConfig.bankMission && !pluginConfig.dynamicBankId) {
+              if (pluginConfig.bankMission && usesStaticBank(pluginConfig)) {
                 debug(`[Hindsight] Setting bank mission...`);
                 await client.setBankMission(pluginConfig.bankMission);
               }
@@ -978,7 +1023,7 @@ export default function (api: MoltbotPluginAPI) {
 
               // Note: Bank mission will be set per-bank when dynamic bank IDs are enabled
               // For now, set it on the default bank
-              if (pluginConfig.bankMission && !pluginConfig.dynamicBankId) {
+              if (pluginConfig.bankMission && usesStaticBank(pluginConfig)) {
                 debug(`[Hindsight] Setting bank mission...`);
                 await client.setBankMission(pluginConfig.bankMission);
               }
@@ -1070,7 +1115,7 @@ export default function (api: MoltbotPluginAPI) {
             const defaultBankId = deriveBankId(undefined, reinitPluginConfig);
             client.setBankId(defaultBankId);
 
-            if (reinitPluginConfig.bankMission && !reinitPluginConfig.dynamicBankId) {
+            if (reinitPluginConfig.bankMission && usesStaticBank(reinitPluginConfig)) {
               await client.setBankMission(reinitPluginConfig.bankMission);
             }
 
@@ -1098,7 +1143,7 @@ export default function (api: MoltbotPluginAPI) {
             const defaultBankId = deriveBankId(undefined, reinitPluginConfig);
             client.setBankId(defaultBankId);
 
-            if (reinitPluginConfig.bankMission && !reinitPluginConfig.dynamicBankId) {
+            if (reinitPluginConfig.bankMission && usesStaticBank(reinitPluginConfig)) {
               await client.setBankMission(reinitPluginConfig.bankMission);
             }
 
@@ -1150,12 +1195,13 @@ export default function (api: MoltbotPluginAPI) {
     debug('[Hindsight] Plugin loaded successfully');
 
     // Register agent hooks for auto-recall and auto-retention
-    if (registeredApis.has(api)) {
-      debug('[Hindsight] Hooks already registered for this api instance, skipping duplicate registration');
+    if (hooksRegistered) {
+      debug('[Hindsight] Hooks already registered in this runtime, skipping duplicate hook registration');
       return;
     }
-    registeredApis.add(api);
+    hooksRegistered = true;
     debug('[Hindsight] Registering agent hooks...');
+    log.info('registering agent hooks');
 
     // Auto-recall: Inject relevant memories before agent processes the message
     // Hook signature: (event, ctx) where event has {prompt, messages?} and ctx has agent context
@@ -1165,6 +1211,24 @@ export default function (api: MoltbotPluginAPI) {
         if (ctx?.messageProvider && pluginConfig.excludeProviders?.includes(ctx.messageProvider)) {
           debug(`[Hindsight] Skipping recall for excluded provider: ${ctx.messageProvider}`);
           return;
+        }
+
+        // Session pattern filtering
+        const sessionKey = ctx?.sessionKey;
+        if (sessionKey) {
+          const ignorePatterns = compileSessionPatterns(pluginConfig.ignoreSessionPatterns ?? []);
+          if (ignorePatterns.length > 0 && matchesSessionPattern(sessionKey, ignorePatterns)) {
+            debug(`[Hindsight] Skipping recall: session '${sessionKey}' matches ignoreSessionPatterns`);
+            return;
+          }
+          const skipStateless = pluginConfig.skipStatelessSessions !== false;
+          if (skipStateless) {
+            const statelessPatterns = compileSessionPatterns(pluginConfig.statelessSessionPatterns ?? []);
+            if (statelessPatterns.length > 0 && matchesSessionPattern(sessionKey, statelessPatterns)) {
+              debug(`[Hindsight] Skipping recall: session '${sessionKey}' matches statelessSessionPatterns (skipStatelessSessions=true)`);
+              return;
+            }
+          }
         }
 
         // Skip auto-recall when disabled (agent has its own recall tool)
@@ -1319,6 +1383,21 @@ ${memoriesFormatted}
           return;
         }
 
+        // Session pattern filtering
+        const agentEndSessionKey = effectiveCtx?.sessionKey;
+        if (agentEndSessionKey) {
+          const ignorePatterns = compileSessionPatterns(pluginConfig.ignoreSessionPatterns ?? []);
+          if (ignorePatterns.length > 0 && matchesSessionPattern(agentEndSessionKey, ignorePatterns)) {
+            debug(`[Hindsight] Skipping retain: session '${agentEndSessionKey}' matches ignoreSessionPatterns`);
+            return;
+          }
+          const statelessPatterns = compileSessionPatterns(pluginConfig.statelessSessionPatterns ?? []);
+          if (statelessPatterns.length > 0 && matchesSessionPattern(agentEndSessionKey, statelessPatterns)) {
+            debug(`[Hindsight] Skipping retain: session '${agentEndSessionKey}' matches statelessSessionPatterns`);
+            return;
+          }
+        }
+
         // Derive bank ID from context — enrich ctx.senderId from the session cache.
         // event.messages in agent_end is clean history without OpenClaw's metadata blocks;
         // the sender ID was captured during before_prompt_build where event.prompt has them.
@@ -1402,28 +1481,26 @@ ${memoriesFormatted}
         }
 
 
-        // Use unique document ID per conversation (sessionKey + timestamp)
-        // Static sessionKey (e.g. "agent:main:main") causes CASCADE delete of old memories
-        const documentId = `${effectiveCtx?.sessionKey || 'session'}-${Date.now()}`;
+        const retainNow = Date.now();
+        const retainRequest = buildRetainRequest(
+          transcript,
+          messageCount,
+          effectiveCtxForRetain,
+          pluginConfig,
+          retainNow,
+          {
+            retentionScope: retainFullWindow ? 'window' : 'turn',
+            windowTurns: retainFullWindow ? (pluginConfig.retainEveryNTurns ?? 1) + (pluginConfig.retainOverlapTurns ?? 0) : undefined,
+          },
+        );
 
         // Retain to Hindsight
-        debug(`[Hindsight] Retaining to bank ${bankId}, document: ${documentId}, chars: ${transcript.length}\n---\n${transcript.substring(0, 500)}${transcript.length > 500 ? '\n...(truncated)' : ''}\n---`);
-        const retainRequest = {
-          content: transcript,
-          document_id: documentId,
-          metadata: {
-            retained_at: new Date().toISOString(),
-            message_count: String(messageCount),
-            channel_type: effectiveCtx?.messageProvider,
-            channel_id: effectiveCtx?.channelId,
-            sender_id: effectiveCtx?.senderId,
-          },
-        };
+        debug(`[Hindsight] Retaining to bank ${bankId}, document: ${retainRequest.document_id}, chars: ${transcript.length}\n---\n${transcript.substring(0, 500)}${transcript.length > 500 ? '\n...(truncated)' : ''}\n---`);
 
         try {
           await client.retain(retainRequest);
           log.trackRetain(bankId, messageCount);
-          debug(`[Hindsight] Retained ${messageCount} messages to bank ${bankId} for session ${documentId}`);
+          debug(`[Hindsight] Retained ${messageCount} messages to bank ${bankId} for session ${retainRequest.document_id}`);
 
           // After a successful retain, try flushing any queued items
           if (retainQueue && retainQueue.size() > 0) {
@@ -1444,6 +1521,7 @@ ${memoriesFormatted}
       }
     });
     debug('[Hindsight] Hooks registered');
+    log.info('agent hooks registered');
   } catch (error) {
     log.error('plugin loading error', error);
     if (error instanceof Error) {
@@ -1454,6 +1532,79 @@ ${memoriesFormatted}
 }
 
 // Export client getter for tools
+
+function sanitizeDocumentIdPart(value: string | undefined, fallback: string): string {
+  const normalized = (value || '').trim();
+  if (!normalized) return fallback;
+  return normalized
+    .replace(/[^a-zA-Z0-9:_-]+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_+|_+$/g, '') || fallback;
+}
+
+function getSessionDocumentBase(effectiveCtx: PluginHookAgentContext | undefined): string {
+  const sessionKeyPart = sanitizeDocumentIdPart(effectiveCtx?.sessionKey, 'session');
+  return `openclaw:${sessionKeyPart}`;
+}
+
+function nextDocumentSequence(effectiveCtx: PluginHookAgentContext | undefined): number {
+  const sequenceKey = effectiveCtx?.sessionKey || 'session';
+  const next = (documentSequenceBySession.get(sequenceKey) || 0) + 1;
+  documentSequenceBySession.set(sequenceKey, next);
+  if (documentSequenceBySession.size > MAX_TRACKED_SESSIONS) {
+    const oldestKey = documentSequenceBySession.keys().next().value;
+    if (oldestKey) {
+      documentSequenceBySession.delete(oldestKey);
+    }
+  }
+  return next;
+}
+
+function extractThreadId(channelId: string | undefined): string | undefined {
+  if (!channelId) return undefined;
+  const match = channelId.match(/(?:^|:)topic:([^:]+)$/);
+  return match?.[1];
+}
+
+export function buildRetainRequest(
+  transcript: string,
+  messageCount: number,
+  effectiveCtx: PluginHookAgentContext | undefined,
+  pluginConfig: PluginConfig,
+  now = Date.now(),
+  options?: { retentionScope?: 'turn' | 'window' | 'manual'; windowTurns?: number; turnIndex?: number },
+): RetainRequest {
+  const parsedSession = effectiveCtx?.sessionKey ? parseSessionKey(effectiveCtx.sessionKey) : {};
+  const turnIndex = options?.turnIndex ?? nextDocumentSequence(effectiveCtx);
+  const retentionScope = options?.retentionScope || 'turn';
+  const documentBase = getSessionDocumentBase(effectiveCtx);
+  const documentKind = retentionScope === 'window' ? 'window' : 'turn';
+  const documentId = `${documentBase}:${documentKind}:${String(turnIndex).padStart(6, '0')}`;
+  const channelId = effectiveCtx?.channelId || parsedSession.channel;
+  const provider = effectiveCtx?.messageProvider || parsedSession.provider;
+  const threadId = extractThreadId(channelId);
+
+  return {
+    content: transcript,
+    document_id: documentId,
+    metadata: {
+      retained_at: new Date(now).toISOString(),
+      message_count: String(messageCount),
+      source: pluginConfig.retainSource || 'openclaw',
+      retention_scope: retentionScope,
+      turn_index: String(turnIndex),
+      session_key: effectiveCtx?.sessionKey,
+      agent_id: effectiveCtx?.agentId || parsedSession.agentId,
+      provider,
+      channel_type: effectiveCtx?.messageProvider,
+      channel_id: channelId,
+      thread_id: threadId,
+      sender_id: effectiveCtx?.senderId,
+      ...(options?.windowTurns !== undefined ? { window_turns: String(options.windowTurns) } : {}),
+    },
+    tags: pluginConfig.retainTags && pluginConfig.retainTags.length > 0 ? pluginConfig.retainTags : undefined,
+  };
+}
 
 export function prepareRetentionTranscript(
   messages: any[],
